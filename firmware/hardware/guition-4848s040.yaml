@@ -1,0 +1,119 @@
+# =============================================================================
+# GUITION ESP32-S3-4848S040 硬體套件：MCU / PSRAM / 分割表 / ST7701S / GT911 / 背光
+# 實機驗證過的時序、觸控校正與 RGB 防跳動設定。
+# 需要主檔提供 globals：panel_last_touch_ms（uint32）。
+# =============================================================================
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  # 雙 OTA 各 3 MB + 9 MB 字型資料區；⚠ 第一次換成此分割表必須 USB 燒錄
+  partitions: partitions_16mb_font.csv   # 相對於主設定檔（firmware/）
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: y
+      CONFIG_ESP32S3_DATA_CACHE_64KB: y
+      # LVGL 大面積回寫切 8 KB 一段，避免 RGB bounce 中斷遲到（樂奇 26.10.15 實測）
+      CONFIG_ESP_MM_CACHE_MSYNC_C2M_CHUNKED_OPS: y
+      CONFIG_ESP_MM_CACHE_MSYNC_C2M_CHUNKED_OPS_MAX_LEN: "0x2000"
+      # 程式與 rodata 從 PSRAM 執行，寫 flash（NVS）時不必關 cache → 畫面不跳
+      CONFIG_SPIRAM_XIP_FROM_PSRAM: y
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: y
+      CONFIG_SPIRAM_RODATA: y
+      CONFIG_LCD_RGB_ISR_IRAM_SAFE: y
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+output:
+  - platform: ledc
+    id: backlight_output
+    pin: GPIO38
+    frequency: 150Hz
+    min_power: 0.01
+    zero_means_zero: true
+
+light:
+  - platform: monochromatic
+    name: "面板背光"
+    id: display_backlight
+    output: backlight_output
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+
+spi:
+  - id: lcd_spi
+    clk_pin: GPIO48
+    mosi_pin: GPIO47
+
+i2c:
+  - id: touchscreen_bus
+    sda: GPIO19
+    scl:
+      number: GPIO45
+      ignore_strapping_warning: true
+
+display:
+  - platform: st7701s
+    id: tft_display
+    dimensions:
+      width: 480
+      height: 480
+    spi_mode: MODE3
+    data_rate: 2MHz
+    color_order: RGB
+    invert_colors: false
+    cs_pin: GPIO39
+    de_pin: GPIO18
+    hsync_pin: GPIO16
+    vsync_pin: GPIO17
+    pclk_pin: GPIO21
+    pclk_frequency: 12MHz
+    pclk_inverted: false
+    hsync_pulse_width: 8
+    hsync_front_porch: 10
+    hsync_back_porch: 20
+    vsync_pulse_width: 8
+    vsync_front_porch: 10
+    vsync_back_porch: 10
+    update_interval: never
+    auto_clear_enabled: false
+    init_sequence:
+      - 1
+      - [0xFF, 0x77, 0x01, 0x00, 0x00, 0x10]
+      - [0xCD, 0x00]
+    data_pins:
+      red: [11, 12, 13, 14, 0]
+      green: [8, 20, 3, 46, 9, 10]
+      blue: [4, 5, 6, 7, 15]
+
+touchscreen:
+  - platform: gt911
+    id: tft_touch
+    display: tft_display
+    # 實機：GT911 宣告 1024×600，但 raw 座標是 480×480，必須明確校正
+    calibration:
+      x_min: 0
+      x_max: 480
+      y_min: 0
+      y_max: 480
+    on_touch:
+      - lambda: id(panel_last_touch_ms) = millis();
+      # 背光關閉時：這一下只喚醒，LVGL 保持暫停到手指放開，避免誤觸底下按鈕
+      - if:
+          condition:
+            lambda: return !id(display_backlight).remote_values.is_on();
+          then:
+            - lvgl.pause:
+      # 依「螢幕亮度」設定點亮（待機調暗時也會恢復）
+      - script.execute: apply_backlight
+    on_release:
+      - lambda: id(panel_last_touch_ms) = millis();
+      - if:
+          condition:
+            lvgl.is_paused:
+          then:
+            - lvgl.resume:

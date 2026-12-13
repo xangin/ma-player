@@ -1,0 +1,14 @@
+# 機敏資料：真實 secrets 永遠不進 git
+secrets.yaml
+**/secrets.yaml
+!secrets.example.yaml
+# 建置快取
+.esphome/
+**/.esphome/
+.pioenvs/
+managed_components/
+tests/host/build/
+__pycache__/
+*.pyc
+.DS_Store
+firmware/build/

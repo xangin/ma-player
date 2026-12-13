@@ -1,0 +1,2345 @@
+# =============================================================================
+# ma-player — GUITION ESP32-S3-4848S040 的 Music Assistant 觸控控制器
+# 直接連 Music Assistant（WebSocket），不經 Home Assistant、不用 Gateway。
+#
+# 編譯（ESPHome 版本鎖 2025.11.5）：
+#   esphome compile firmware/ma-player.yaml
+# 設定：複製 firmware/secrets.example.yaml → firmware/secrets.yaml 填入 Wi-Fi、MA 網址與 Token。
+# 說明：README.md
+# =============================================================================
+
+substitutions:
+  devicename: ma-player
+  friendly_name: "MA 播放控制器"
+  fw_version: "2026.12.12"
+
+esphome:
+  name: ${devicename}
+  friendly_name: ${friendly_name}
+  min_version: 2025.11.5
+  project:
+    name: "SimonIoT.ma-player"
+    version: ${fw_version}
+  includes:
+    - ui/font_pack.h
+    - ui/screenshot.h
+    - ui/ui_helpers.h
+  platformio_options:
+    build_flags:
+      - -DLV_USE_SNAPSHOT=1  # 截圖功能（/screenshot）需要
+  on_boot:
+    - priority: -100  # LVGL 物件已建立
+      then:
+        - lambda: |-
+            // flash 字型包掛在編譯期字型後面：簡中、日文漢字、韓文與罕用字
+            auto &fp = ui::FontPack::get();
+            if (fp.begin()) {
+              fp.attach(font_title_engine->get_lv_font(), 28);
+              fp.attach(font_body_engine->get_lv_font(), 22);
+            }
+            id(font_pack_status).publish_state(fp.status());
+            id(fw_version_text).update();
+            // 截圖：GET /screenshot?page=0..6[&act=user|open|busy|toast&arg=N]
+            ui::Screenshot::get().begin(
+                [](int page) {
+                  if (page < 0 || page > 7) return false;
+                  id(panel_last_touch_ms) = millis();  // 截圖換頁算一次操作，不會被閒置計時切回待機
+                  id(lvgl_comp)->show_page(page, LV_SCR_LOAD_ANIM_NONE, 0);
+                  return true;
+                },
+                [](const std::string &act, int arg) -> uint32_t {
+                  if (act == "user") { id(on_user_row).execute(arg); return 4000; }
+                  if (act == "open") { id(on_playlist_row).execute(arg); return 3000; }
+                  if (act == "busy") { ui::busy_start(id(ma_client)); return 300; }   // 只顯示遮罩，不送命令
+                  if (act == "play") { id(play_open).execute("replace", arg); return 300; }  // 實際播放（測試用）
+                  if (act == "qdown") { ui::nav_page(ui::queue_nav(), 1, 288); return 800; }
+                  if (act == "ppdown") { ui::nav_page(ui::players_nav(), 1, 336); return 800; }
+                  if (act == "pldown") { ui::nav_page(ui::playlist_nav(), 1, 336); return 800; }
+                  if (act == "select") { id(on_player_row).execute(arg); return 2500; }
+                  if (act == "toast") { ui::show_toast("提示訊息測試：已加入佇列", font_body_engine); return 300; }
+                  return 0;
+                });
+            // 單行文字：固定行高，長文字用「…」截斷，不換行壓到別的元件
+            for (lv_obj_t *l : {id(now_artist), id(ctrl_artist), id(ctrl_player_name), id(ctrl_user_name),
+                                id(us_subtitle), id(tr_title), id(tr_subtitle), id(busy_sub)})
+              ui::single_line(l);
+            ui::nav_bind(ui::players_nav(), id(pp_list), id(pp_up), id(pp_down));
+            // 播放清單翻頁鍵：到底再按「下」會自動載入下一批
+            {
+              auto &n = ui::playlist_nav();
+              ui::nav_bind(n, id(pl_list), id(pl_up), id(pl_down));
+              n.has_more = []() { return id(ma_client)->playlists_has_more(); };
+              n.load_more = []() { id(ma_client)->load_playlists(true); };
+            }
+            {
+              auto &n = ui::queue_nav();
+              ui::nav_bind(n, id(q_list), id(q_up), id(q_down));
+              n.has_more = []() { return id(ma_client)->queue_has_more(); };
+              n.load_more = []() { id(ma_client)->load_queue(true); };
+            }
+            // 開始播放的載入遮罩（top_layer）
+            ui::busy().box = id(busy_overlay);
+            // YAML 的 text: "" 不會覆寫 LVGL 預設的「Text」，動態標籤一律先清空
+            for (lv_obj_t *l : {id(tr_title), id(tr_subtitle), id(busy_sub), id(set_info), id(set_bl_val), id(set_sb_val),
+                                id(set_idle_val), id(set_off_val), id(q_player), id(now_title), id(now_artist), id(now_hint), id(ctrl_title), id(ctrl_artist),
+                                id(ctrl_player_name), id(ctrl_user_name), id(ctrl_vol_pct)})
+              lv_label_set_text(l, "");
+            // 設定頁：載入存好的值
+            lv_slider_set_value(id(set_bl), id(bl_active), LV_ANIM_OFF);
+            lv_slider_set_value(id(set_sb), id(bl_standby), LV_ANIM_OFF);
+            // 提示訊息（放在最上層，任何頁面都看得到）
+            auto &t = ui::toast();
+            t.box = lv_obj_create(lv_layer_top());
+            lv_obj_remove_style_all(t.box);
+            lv_obj_set_size(t.box, 440, LV_SIZE_CONTENT);
+            lv_obj_align(t.box, LV_ALIGN_BOTTOM_MID, 0, -16);
+            lv_obj_set_style_bg_color(t.box, lv_color_hex(0x2A3242), 0);
+            lv_obj_set_style_bg_opa(t.box, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(t.box, 14, 0);
+            lv_obj_set_style_pad_all(t.box, 12, 0);
+            lv_obj_clear_flag(t.box, LV_OBJ_FLAG_CLICKABLE);
+            t.label = lv_label_create(t.box);
+            lv_obj_set_width(t.label, 416);
+            lv_label_set_long_mode(t.label, LV_LABEL_LONG_WRAP);
+            lv_obj_set_style_text_align(t.label, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_font(t.label, font_body_engine->get_lv_font(), 0);
+            lv_obj_set_style_text_color(t.label, lv_color_hex(0xFFFFFF), 0);
+            ui::show(t.box, false);
+            id(last_cmd_errors) = id(ma_client)->command_error_count();
+            ui::cover_now().bind(id(cover_now), id(now_cover_img), id(now_cover_ph));
+            ui::cover_ctrl().bind(id(cover_ctrl), id(ctrl_cover_img), id(ctrl_cover_ph));
+            ui::on_row_click(ui::LIST_PLAYLISTS) = [](int idx) { id(on_playlist_row).execute(idx); };
+            ui::on_row_click(ui::LIST_PLAYERS) = [](int idx) { id(on_player_row).execute(idx); };
+            ui::on_row_click(ui::LIST_USERS) = [](int idx) { id(on_user_row).execute(idx); };
+            ui::on_row_click(ui::LIST_TRACKS) = [](int idx) { id(on_track_row).execute(idx); };
+            ui::on_row_click(ui::LIST_QUEUE) = [](int idx) { id(on_queue_row).execute(idx); };
+        - script.execute: ui_refresh
+        - script.execute: settings_refresh
+        - script.execute: apply_backlight
+
+packages:
+  hardware: !include hardware/guition-4848s040.yaml
+
+logger:
+  level: INFO
+  logs:
+    online_image: WARN
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "MA-Player Setup"
+
+captive_portal:
+
+# 區網 OTA；沒有 api:（不依賴 Home Assistant）
+# OTA 與診斷網頁不設密碼（僅限可信任的家用區網）
+ota:
+  - platform: esphome
+    on_begin:
+      - light.turn_off:
+          id: display_backlight
+          transition_length: 0s
+  # 網頁上傳韌體（http://<IP>/ 下方 OTA Update），免裝 ESPHome
+  - platform: web_server
+
+# 區網診斷網頁（連線狀態、錯誤、記憶體）；無密碼，勿對外網開放
+web_server:
+  port: 80
+  version: 3
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [music_assistant]
+
+http_request:
+  timeout: 8s
+  verify_ssl: false  # 只用於區網 MA imageproxy（http）；正式改 https 時須開啟憑證驗證
+
+music_assistant:
+  id: ma_client
+  url: !secret ma_url
+  users:
+    - name: !secret ma_user_1_name
+      token: !secret ma_token_1
+    - name: !secret ma_user_2_name
+      token: !secret ma_token_2
+  status:
+    name: "MA status 連線狀態"
+  last_error:
+    name: "MA last error 最後錯誤"
+  server_version:
+    name: "MA server 伺服器版本"
+  user:
+    name: "MA user 使用者"
+  reconnects:
+    name: "MA reconnects 重新連線次數"
+  rx_dropped:
+    name: "MA rx dropped 丟棄訊息數"
+  heap_min_free:
+    name: "Heap min free 內部 RAM 最低剩餘"
+  psram_free:
+    name: "PSRAM free 剩餘"
+  on_connection:
+    - script.execute: ui_refresh
+    - if:
+        condition:
+          lambda: return id(current_page) == 6;
+        then:
+          - script.execute: settings_refresh
+  on_now_playing:
+    - script.execute: ui_refresh
+    - if:  # 佇列頁：目前播放的那首要跟著換標示
+        condition:
+          lambda: return id(current_page) == 7;
+        then:
+          - lambda: ui::build_queue(id(q_list), id(ma_client), font_body_engine);
+  on_progress:
+    - script.execute: ui_progress
+  on_playlists:
+    - lambda: ui::build_playlists(id(pl_list), id(ma_client), font_body_engine, mdi_28_engine);
+  on_queue:
+    - if:
+        condition:
+          lambda: return id(current_page) == 7;
+        then:
+          - lambda: ui::build_queue(id(q_list), id(ma_client), font_body_engine);
+  on_tracks:
+    - if:
+        condition:
+          lambda: return id(current_page) == 5;
+        then:
+          - script.execute: tracks_refresh
+  on_players:
+    - if:
+        condition:
+          lambda: return id(current_page) == 3;
+        then:
+          - lambda: ui::build_players(id(pp_list), id(ma_client), font_body_engine, mdi_28_engine);
+    - if:
+        condition:
+          lambda: return id(current_page) == 4;
+        then:
+          - lambda: ui::build_users(id(us_list), id(ma_client), font_body_engine, mdi_28_engine);
+
+debug:
+  update_interval: 60s
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_text
+      name: "IP address 位址"
+    ssid:
+      name: "WiFi SSID 連線名稱"
+    mac_address:
+      name: "MAC address 網卡位址"
+  - platform: version
+    name: "ESPHome version 版本"
+    hide_timestamp: true
+  - platform: template
+    id: fw_version_text
+    name: "Firmware version 韌體版本"
+    icon: "mdi:alpha-p-box"
+    entity_category: diagnostic
+    update_interval: never
+    lambda: return {ESPHOME_PROJECT_VERSION};
+  - platform: template
+    id: font_pack_status
+    name: "Font pack 字型包"
+    entity_category: diagnostic
+
+sensor:
+  - platform: debug
+    free:
+      name: "Heap free 內部 RAM 剩餘"
+    block:
+      name: "Heap max block 內部 RAM 最大區塊"
+  - platform: wifi_signal
+    name: "WiFi signal 訊號"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime 開機時間"
+    unit_of_measurement: "h"
+    accuracy_decimals: 1
+    filters:
+      - lambda: return x / 3600;
+  - platform: internal_temperature
+    name: "ESP32 temperature 晶片溫度"
+    update_interval: 60s
+
+button:
+  - platform: restart
+    name: "Restart 重開機"
+
+# ---- 封面：MA imageproxy 只接受 80/160/256/512/1024，抓 512/256 再縮到元件尺寸 ----
+online_image:
+  - id: cover_now
+    url: "http://127.0.0.1/none.jpg"  # 執行期由 ui::CoverSlot 設定
+    format: JPEG
+    type: RGB565
+    resize: 340x340
+    update_interval: never
+    buffer_size: 8192
+    on_download_finished:
+      - lambda: ui::cover_now().on_finished();
+    on_error:
+      - lambda: ui::cover_now().on_error();
+  - id: cover_ctrl
+    url: "http://127.0.0.1/none.jpg"
+    format: JPEG
+    type: RGB565
+    resize: 166x166
+    update_interval: never
+    buffer_size: 8192
+    on_download_finished:
+      - lambda: ui::cover_ctrl().on_finished();
+    on_error:
+      - lambda: ui::cover_ctrl().on_error();
+
+# ---- 字型 ----
+# 編譯期字型只含介面固定文字（tools/gen_glyphs.py 產生）；歌名等動態文字由 flash 字型包補足
+# （fontdata 分割區，tools/build_fontpack.py：繁中 Big5、簡中 GB2312、日文漢字、韓文 2,350 字）。
+# 尺寸必須與字型包一致：28 與 22。
+font:
+  - file: fonts/NotoSansTC-Medium.ttf
+    id: font_title
+    size: 28
+    bpp: 4
+    glyphs: !include fonts/ui_glyphs.yaml
+  - file: fonts/NotoSansTC-Medium.ttf
+    id: font_body
+    size: 22
+    bpp: 4
+    glyphs: !include fonts/ui_glyphs.yaml
+  # 控制頁底列專用（比內文大一號），只含這幾個字
+  - file: fonts/NotoSansTC-Medium.ttf
+    id: font_btn
+    size: 24
+    bpp: 4
+    glyphs: ["佇", "列", "播", "放", "清", "單"]
+  - file: fonts/materialdesignicons-7296.ttf
+    id: mdi_28
+    size: 28
+    bpp: 4
+    glyphs: [
+      "\U000F04C3", # speaker
+      "\U000F0B55", # account-circle-outline
+      "\U000F0141", # chevron-left
+      "\U000F0142", # chevron-right
+      "\U000F0388", # music-note
+      "\U000F012C", # check
+      "\U000F057E", # volume-high
+      "\U000F0581", # volume-off
+      "\U000F0411", # playlist-play
+      "\U000F0CB8", # playlist-music
+      "\U000F0164", # cloud-off-outline
+      "\U000F06A1", # home-outline
+      "\U000F08BB", # cog-outline
+      "\U000F00DF", # brightness-6
+      "\U000F0594", # weather-night
+      "\U000F051B", # timer-outline
+      "\U000F0374", # minus
+      "\U000F0415", # plus
+      "\U000F0412", # playlist-plus
+      "\U000F040A", # play
+      "\U000F02FD", # information-outline
+      "\U000F0709", # restart
+      "\U000F005D", # arrow-up
+      "\U000F0045", # arrow-down
+      "\U000F0D90", # monitor-off
+      "\U000F03E4", # pause（待機頁小控制列）
+      "\U000F04AE", # skip-previous
+      "\U000F04AD", # skip-next
+      "\U000F075D", # volume-plus
+      "\U000F075E", # volume-minus
+      "\U000F0450", # refresh
+    ]
+  - file: fonts/materialdesignicons-7296.ttf
+    id: mdi_36
+    size: 36
+    bpp: 4
+    glyphs: [
+      "\U000F04AD", # skip-next
+      "\U000F04AE", # skip-previous
+      "\U000F049F", # shuffle-variant
+      "\U000F049E", # shuffle-disabled
+      "\U000F0456", # repeat
+      "\U000F0457", # repeat-off
+      "\U000F0458", # repeat-once
+      "\U000F040A", # play
+      "\U000F03E4", # pause
+      "\U000F0411", # playlist-play
+      "\U000F0CB8", # playlist-music
+      "\U000F075D", # volume-plus
+      "\U000F075E", # volume-minus
+    ]
+  - file: fonts/materialdesignicons-7296.ttf
+    id: mdi_96
+    size: 96
+    bpp: 2
+    glyphs: ["\U000F0388"]  # 無封面時的音符
+
+globals:
+  - id: panel_last_touch_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: current_page  # 0 待機 1 控制 2 播放清單 3 播放器 4 使用者 5 清單內頁 6 設定 7 佇列
+    type: int
+    initial_value: "0"
+  - id: progress_dragging
+    type: bool
+    initial_value: "false"
+  - id: volume_dragging
+    type: bool
+    initial_value: "false"
+  - id: tr_index  # 目前開啟的播放清單（播放清單頁的索引）
+    type: int
+    initial_value: "-1"
+  - id: play_needs_playlist
+    type: bool
+    initial_value: "false"
+  - id: need_player  # 按播放／播放清單時還沒選播放器
+    type: bool
+    initial_value: "false"
+  # ---- 設定（存在 flash）----
+  - id: bl_active  # 螢幕亮度 %
+    type: int
+    restore_value: true
+    initial_value: "80"
+  - id: bl_standby  # 待機畫面亮度 %，0 = 關閉螢幕
+    type: int
+    restore_value: true
+    initial_value: "30"
+  - id: idle_s  # 閒置幾秒回待機畫面
+    type: int
+    restore_value: true
+    initial_value: "30"
+  - id: off_s  # 沒在播放時幾秒後關閉螢幕，0 = 永不
+    type: int
+    restore_value: true
+    initial_value: "180"
+  - id: last_play_ms  # 最後一次偵測到播放中的時間
+    type: uint32_t
+    initial_value: "0"
+  - id: vol_hold_until  # 按 +/- 後短暫不讓 MA 的舊音量蓋掉畫面
+    type: uint32_t
+    initial_value: "0"
+  - id: bl_applied  # 目前已套用的亮度（-1 = 強制重新套用）
+    type: int
+    initial_value: "-1"
+  - id: last_cmd_errors
+    type: uint32_t
+    initial_value: "0"
+
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          ui::Screenshot::get().service();
+          ui::toast_tick();
+          // MA 回報命令錯誤 → 畫面提示（不再靜悄悄）
+          uint32_t n = id(ma_client)->command_error_count();
+          if (n != id(last_cmd_errors)) {
+            id(last_cmd_errors) = n;
+            ui::show_toast(ui::friendly_error(id(ma_client)->last_error()), font_body_engine);
+          }
+          // 開始播放的載入遮罩：有新曲目資訊就自動收起
+          if (ui::busy_tick(id(ma_client)) == 2)
+            ui::show_toast("播放器沒有回應，請再試一次", font_body_engine);
+  - interval: 1s
+    then:
+      - lambda: if (id(ma_client)->is_playing()) id(last_play_ms) = millis();
+      - lambda: |-
+          ui::cover_now().tick(millis());
+          ui::cover_ctrl().tick(millis());
+      - script.execute: ui_progress
+      # 無操作自動回待機（設定頁可調時間）；載入遮罩顯示中不跳頁
+      - if:
+          condition:
+            lambda: |-
+              // 螢幕關著時不回待機（關燈時已換到控制頁，喚醒要看到控制頁）
+              return id(current_page) != 0 && id(bl_applied) != 0 && !id(progress_dragging) && !id(volume_dragging) && !ui::busy().active &&
+                     millis() - id(panel_last_touch_ms) > (uint32_t) id(idle_s) * 1000UL;
+          then:
+            - lvgl.page.show: page_now
+      - script.execute: apply_backlight
+
+script:
+  # 依目前 MA 狀態刷新所有畫面（只讀 id(ma_client) 的精簡介面）
+  - id: ui_refresh
+    then:
+      - lambda: |-
+          auto *mc = id(ma_client);
+          const auto &np = mc->now_playing();
+          const bool online = mc->is_online();
+          auto *fb = font_body_engine;
+          auto *ft = font_title_engine;
+
+          // 歌名／歌手：沒有曲目時顯示連線狀態
+          std::string title = mc->title();
+          std::string artist = mc->artist();
+          if (title.empty()) {
+            // 沒有曲目（含剛切換使用者、還沒選播放器）：一律顯示「沒有播放」，不留上一位的內容
+            title = "目前沒有播放";
+            artist = !online ? mc->status_text() : np.player_id.empty() ? std::string("請先選擇播放器") : np.player_name;
+          }
+          ui::set_label(id(now_title), title, ft);
+          ui::set_label(id(now_artist), artist, fb);
+          ui::set_label(id(ctrl_title), title, ft);
+          ui::set_label(id(ctrl_artist), artist, fb);
+
+          // 待機畫面第三行：暫停／離線／錯誤提示
+          std::string hint;
+          if (!online && !title.empty() && !mc->title().empty()) hint = mc->status_text() + "（資料可能過期）";
+          else if (mc->is_paused()) hint = "已暫停";
+          ui::set_label(id(now_hint), hint, fb);
+          ui::show(id(now_hint), !hint.empty());
+          ui::show(id(now_offline), !online);
+          ui::show(id(ctrl_offline), !online);
+
+          // 頂列
+          ui::set_label(id(ctrl_player_name), np.player_name.empty() ? std::string("選擇播放器") : np.player_name, fb);
+          ui::set_label(id(ctrl_user_name), mc->user_name(), fb);
+
+          // 播放鍵
+          lv_label_set_text(id(ctrl_play_icon), mc->is_playing() ? "\U000F03E4" : "\U000F040A");
+          lv_label_set_text(id(now_play_icon), mc->is_playing() ? "\U000F03E4" : "\U000F040A");
+          const bool can_ctrl = online && !np.player_id.empty() && np.player_available;
+          ui::enable(id(btn_play), can_ctrl || (online && np.player_id.empty()));  // 沒選播放器時按下會帶去選
+          ui::enable(id(btn_prev), can_ctrl);
+          ui::enable(id(btn_next), can_ctrl);
+          ui::enable(id(now_play), can_ctrl || (online && np.player_id.empty()));
+          ui::enable(id(now_prev), can_ctrl);
+          ui::enable(id(now_next), can_ctrl);
+          ui::enable(id(now_vol_down), can_ctrl && mc->has_volume());
+          ui::enable(id(now_vol_up), can_ctrl && mc->has_volume());
+
+          // 隨機／循環：只有 MA 佇列才可用；狀態以 MA 回傳為準
+          const bool q = can_ctrl && mc->has_queue();
+          ui::enable(id(btn_shuffle), q);
+          ui::enable(id(btn_repeat), q);
+          lv_label_set_text(id(ctrl_shuffle_icon), np.shuffle ? "\U000F049F" : "\U000F049E");
+          lv_obj_set_style_text_color(id(ctrl_shuffle_icon), lv_color_hex(np.shuffle ? 0x8AB4F8 : 0xFFFFFF), 0);
+          const char *rep = np.repeat == ma::RepeatMode::ONE ? "\U000F0458"
+                          : np.repeat == ma::RepeatMode::ALL ? "\U000F0456" : "\U000F0457";
+          lv_label_set_text(id(ctrl_repeat_icon), rep);
+          lv_obj_set_style_text_color(id(ctrl_repeat_icon),
+              lv_color_hex(np.repeat == ma::RepeatMode::ONE || np.repeat == ma::RepeatMode::ALL ? 0x8AB4F8 : 0xFFFFFF), 0);
+
+          // 音量：播放器不支援時整列隱藏
+          const bool vol = can_ctrl && mc->has_volume() && np.volume_level >= 0;
+          ui::show(id(ctrl_volume_row), vol);
+          if (vol && !id(volume_dragging) && (int32_t) (millis() - id(vol_hold_until)) >= 0) {
+            lv_slider_set_value(id(ctrl_volume), np.volume_level, LV_ANIM_OFF);
+            ui::set_label(id(ctrl_vol_pct), std::to_string(np.volume_level) + "%", fb);
+          }
+          lv_label_set_text(id(ctrl_mute_icon), np.volume_muted ? "\U000F0581" : "\U000F057E");
+
+          // 進度條：不支援 seek 時停用
+          ui::enable(id(ctrl_progress), can_ctrl && mc->can_seek());
+          ui::set_label(id(ctrl_total), np.track.duration > 0 ? ui::fmt_time(np.track.duration) : std::string("--:--"), fb);
+
+      - script.execute: ui_progress
+      - script.execute: ui_load_cover
+
+  # 只更新進度（每秒＋MA 時間事件）
+  - id: ui_progress
+    then:
+      - lambda: |-
+          if (id(current_page) != 1) return;
+          auto *mc = id(ma_client);
+          int dur = mc->duration_s();
+          int el = mc->elapsed_s();
+          if (!id(progress_dragging)) {
+            lv_slider_set_value(id(ctrl_progress), dur > 0 ? (int)((int64_t) el * 1000 / dur) : 0, LV_ANIM_OFF);
+            const bool has_track = !mc->now_playing().track.empty();
+            ui::set_label(id(ctrl_elapsed), has_track && (dur > 0 || el > 0) ? ui::fmt_time(el) : std::string("--:--"), font_body_engine);
+          }
+
+  # 只下載目前可見頁面的封面
+  - id: ui_load_cover
+    then:
+      - lambda: |-
+          if (id(current_page) == 0) ui::cover_now().want(id(ma_client)->image_url(512));
+          if (id(current_page) == 1) ui::cover_ctrl().want(id(ma_client)->image_url(256));
+
+  # 點播放清單：進內頁看曲目（不直接問要不要播）
+  - id: on_playlist_row
+    parameters:
+      idx: int
+    then:
+      - lambda: |-
+          if (idx == ui::TAIL_INDEX) {
+            id(ma_client)->load_playlists(!id(ma_client)->playlists_error().empty() ? false : true);
+            id(tr_index) = -2;  // 不進內頁
+            return;
+          }
+          if (id(ma_client)->playlist(idx) == nullptr) {
+            id(tr_index) = -2;
+            return;
+          }
+          id(tr_index) = idx;
+          id(ma_client)->open_playlist(idx);
+          ui::set_label(id(tr_title), id(ma_client)->playlist(idx)->name, font_title_engine);
+          ui::tracks_reset(id(tr_list));
+      - if:
+          condition:
+            lambda: return id(tr_index) >= 0;
+          then:
+            - lvgl.page.show: page_tracks
+            - script.execute: tracks_refresh
+
+  - id: tracks_refresh
+    then:
+      - lambda: |-
+          ui::set_label(id(tr_subtitle), ui::tracks_subtitle(id(ma_client)), font_body_engine);
+          ui::tracks_render(id(tr_list), id(ma_client), font_body_engine);
+
+  # 曲目列：點歌 = 從這首開始播放整個清單；尾端列 = 顯示更多／重試
+  - id: on_track_row
+    parameters:
+      idx: int
+    then:
+      - lambda: |-
+          auto *mc = id(ma_client);
+          if (idx == ui::TAIL_INDEX) {
+            if (!mc->tracks_error().empty() && id(tr_index) >= 0) {
+              mc->open_playlist(id(tr_index));
+              ui::tracks_reset(id(tr_list));
+            } else {
+              ui::track_view().want += 60;
+            }
+            id(tracks_refresh).execute();
+            return;
+          }
+          id(play_open).execute("replace", idx);
+
+  # 佇列：點某首 = 跳到那首播放；尾端列 = 載入更多／重試
+  - id: on_queue_row
+    parameters:
+      idx: int
+    then:
+      - lambda: |-
+          auto *mc = id(ma_client);
+          id(need_player) = false;
+          if (idx == ui::TAIL_INDEX) {
+            mc->load_queue(mc->queue_error().empty());
+            return;
+          }
+          const auto &q = mc->queue_entries();
+          if (idx < 0 || idx >= (int) q.size()) return;
+          if (q[idx].queue_item_id == mc->now_playing().track.queue_item_id && mc->is_playing()) {
+            id(need_player) = true;  // 已經在播這首：直接回控制頁
+            return;
+          }
+          if (!mc->play_queue_index(idx)) return;
+          ui::set_label(id(busy_sub), q[idx].title, font_body_engine);
+          ui::busy_start(mc);
+      - if:
+          condition:
+            lambda: return id(need_player) || ui::busy().active;
+          then:
+            - lvgl.page.show: page_ctrl
+
+  # 播放目前開啟的清單：replace = 立即播放（idx >= 0 從那首開始）；add = 加到佇列尾端
+  - id: play_open
+    parameters:
+      option: std::string
+      idx: int
+    then:
+      - lambda: |-
+          auto *mc = id(ma_client);
+          id(need_player) = !mc->has_player();
+          if (id(need_player)) {
+            ui::show_toast("請先選擇要播放的播放器", font_body_engine);
+            return;
+          }
+          if (option == "add") {
+            if (mc->play_open_playlist("add"))
+              ui::show_toast("已把「" + mc->open_playlist_info().name + "」加到 " + mc->player_name() + " 的佇列", font_body_engine);
+            return;
+          }
+          if (!mc->play_open_playlist(option.c_str(), idx)) {
+            ui::show_toast(mc->is_online() ? std::string("無法播放這個清單，請重新開啟") : "無法播放：" + mc->status_text(), font_body_engine);
+            return;
+          }
+          ui::set_label(id(busy_sub), mc->open_playlist_info().name, font_body_engine);
+          ui::busy_start(mc);
+      - if:
+          condition:
+            lambda: return id(need_player);
+          then:
+            - lvgl.page.show: page_players
+          else:
+            - if:
+                condition:
+                  lambda: return ui::busy().active;
+                then:
+                  - lvgl.page.show: page_ctrl
+
+  - id: on_player_row
+    parameters:
+      idx: int
+    then:
+      - lambda: |-
+          auto players = id(ma_client)->visible_players();
+          if (idx < 0 || idx >= (int) players.size()) return;
+          id(ma_client)->select_player(players[idx]->player_id);
+      - script.execute: ui_refresh
+      - lvgl.page.show: page_ctrl
+
+  - id: on_user_row
+    parameters:
+      idx: int
+    then:
+      - lambda: |-
+          if (idx < 0) return;
+          id(ma_client)->switch_user((size_t) idx);
+          ui::busy_stop();
+          ui::build_users(id(us_list), id(ma_client), font_body_engine, mdi_28_engine);
+      - script.execute: ui_refresh
+      - lvgl.page.show: page_ctrl
+
+  # 播放鍵：空佇列按播放不會有任何效果，改成帶去選播放清單
+  - id: on_play_button
+    then:
+      - lambda: |-
+          auto *mc = id(ma_client);
+          const auto &np = mc->now_playing();
+          id(need_player) = !mc->has_player();
+          const bool empty = !id(need_player) && !mc->is_playing() && np.track.empty() && np.queue_items == 0 && mc->has_queue();
+          id(play_needs_playlist) = empty;
+          if (id(need_player)) ui::show_toast("請先選擇播放器", font_body_engine);
+          else if (empty) ui::show_toast(mc->player_name() + " 的佇列是空的，請選一個播放清單", font_body_engine);
+          else mc->play_pause();
+      - if:
+          condition:
+            lambda: return id(need_player);
+          then:
+            - lvgl.page.show: page_players
+      - if:
+          condition:
+            lambda: return id(play_needs_playlist);
+          then:
+            - lvgl.page.show: page_playlists
+
+  # 背光：待機畫面閒置超過設定時間用「待機亮度」，其他時候用「螢幕亮度」
+  - id: apply_backlight
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const bool standby = id(current_page) == 0 && now - id(panel_last_touch_ms) > (uint32_t) id(idle_s) * 1000UL;
+          // 沒在播放、也沒人碰超過設定時間：完全關閉，點一下喚醒（那一下不會按到東西）
+          const uint32_t off_ms = (uint32_t) id(off_s) * 1000UL;
+          const bool off = id(off_s) > 0 && !id(ma_client)->is_playing() && now - id(panel_last_touch_ms) > off_ms &&
+                           now - id(last_play_ms) > off_ms;
+          const int target = off ? 0 : standby ? id(bl_standby) : id(bl_active);
+          if (target == id(bl_applied)) return;
+          const int prev = id(bl_applied);
+          id(bl_applied) = target;
+          if (target <= 0) {
+            auto c = id(display_backlight).turn_off();
+            c.set_transition_length(800);
+            c.perform();
+          } else {
+            auto c = id(display_backlight).turn_on();
+            c.set_brightness(target / 100.0f);
+            c.set_transition_length(prev < 0 || target > prev ? 0 : 800);  // 變亮立即、變暗淡出
+            c.perform();
+          }
+      # 螢幕關掉時就先換到控制頁：之後點一下喚醒，看到的直接是控制頁
+      - if:
+          condition:
+            lambda: return id(bl_applied) == 0 && id(current_page) != 1;
+          then:
+            - lvgl.page.show: page_ctrl
+
+  # 設定頁：顯示目前的值
+  - id: settings_refresh
+    then:
+      - lambda: |-
+          auto *fb = font_body_engine;
+          ui::set_label(id(set_bl_val), std::to_string(id(bl_active)) + "%", fb);
+          ui::set_label(id(set_sb_val), id(bl_standby) <= 0 ? std::string("關閉螢幕") : std::to_string(id(bl_standby)) + "%", fb);
+          const int s = id(idle_s);
+          ui::set_label(id(set_idle_val), s < 60 ? std::to_string(s) + " 秒" : std::to_string(s / 60) + " 分鐘", fb);
+          const int o = id(off_s);
+          ui::set_label(id(set_off_val), o <= 0 ? std::string("永不") : std::to_string(o / 60) + " 分鐘", fb);
+          auto *mc = id(ma_client);
+          std::string info = "使用者 " + mc->user_name() + " · MA " + mc->status_text();
+          if (!mc->protocol().server_info().server_version.empty()) info += " " + mc->protocol().server_info().server_version;
+          info += "\nIP " + (id(ip_text).has_state() ? id(ip_text).state : std::string("—"));
+          info += "\n韌體 ${fw_version}";
+          ui::set_label(id(set_info), info, fb);
+
+  - id: volume_step
+    parameters:
+      delta: int
+    then:
+      - lambda: |-
+          int t = id(ma_client)->volume_step(delta);
+          if (t < 0) return;
+          id(vol_hold_until) = millis() + 1500;
+          lv_slider_set_value(id(ctrl_volume), t, LV_ANIM_OFF);
+          ui::set_label(id(ctrl_vol_pct), std::to_string(t) + "%", font_body_engine);
+          if (id(current_page) == 0) ui::show_toast("音量 " + std::to_string(t) + "%", font_body_engine, 1200);
+
+  # 沒在播放時關閉螢幕：1、2、3、5、10、30 分鐘、永不（0）
+  - id: off_step
+    parameters:
+      dir: int
+    then:
+      - lambda: |-
+          static const int OPTS[] = {60, 120, 180, 300, 600, 1800, 0};
+          constexpr int LAST = 6;
+          int i = 0;
+          while (i < LAST && OPTS[i] != id(off_s)) i++;
+          i += dir;
+          if (i < 0) i = 0;
+          if (i > LAST) i = LAST;
+          id(off_s) = OPTS[i];
+      - script.execute: settings_refresh
+
+  # 閒置時間：15 秒、30 秒、1、2、5、10 分鐘
+  - id: idle_step
+    parameters:
+      dir: int
+    then:
+      - lambda: |-
+          static const int OPTS[] = {15, 30, 60, 120, 300, 600};
+          int i = 0;
+          while (i < 5 && OPTS[i] < id(idle_s)) i++;
+          i += dir;
+          if (i < 0) i = 0;
+          if (i > 5) i = 5;
+          id(idle_s) = OPTS[i];
+      - script.execute: settings_refresh
+
+# ---- LVGL ----
+lvgl:
+  id: lvgl_comp
+  displays:
+    - tft_display
+  touchscreens:
+    - tft_touch
+  buffer_size: 100%
+  color_depth: 16
+  bg_color: 0x111318
+  default_font: font_body
+  resume_on_input: false
+  style_definitions:
+    - id: st_flat_btn  # 透明按鈕（圖示按鈕、頂列）
+      bg_opa: TRANSP
+      border_width: 0
+      shadow_width: 0
+      radius: 12
+      pad_all: 0
+    - id: st_pressed
+      bg_color: 0x1B2230
+      bg_opa: COVER
+    - id: st_disabled
+      opa: 40%
+    - id: st_card_box  # 封面容器
+      bg_color: 0x252B36
+      bg_opa: COVER
+      border_width: 0
+      pad_all: 0
+      clip_corner: true
+
+  # 最上層：開始播放後的載入遮罩（擋住誤觸，有新曲目資訊就自動消失）
+  top_layer:
+    widgets:
+      - obj:
+          id: busy_overlay
+          x: 0
+          y: 0
+          width: 480
+          height: 480
+          bg_color: 0x000000
+          bg_opa: 65%
+          border_width: 0
+          radius: 0
+          pad_all: 0
+          scrollable: false
+          hidden: true
+          widgets:
+            - obj:
+                align: CENTER
+                width: 340
+                height: 216
+                bg_color: 0x1B2230
+                bg_opa: COVER
+                border_width: 0
+                radius: 20
+                pad_all: 0
+                scrollable: false
+                widgets:
+                  - spinner:
+                      align: TOP_MID
+                      y: 24
+                      width: 72
+                      height: 72
+                      spin_time: 1s
+                      arc_length: 70deg
+                      arc_width: 8
+                      arc_color: 0x3A3F4A
+                      arc_rounded: true
+                      indicator:
+                        arc_width: 8
+                        arc_color: 0x8AB4F8
+                        arc_rounded: true
+                  - label:
+                      align: TOP_MID
+                      y: 116
+                      text_font: font_body
+                      text_color: 0xFFFFFF
+                      text: "正在開始播放…"
+                  - label:
+                      id: busy_sub
+                      align: TOP_MID
+                      y: 156
+                      width: 300
+                      text_align: CENTER
+                      text_font: font_body
+                      text_color: 0x9AA0AA
+                      text: ""
+
+  pages:
+    # ======================= 01 播放待機 =======================
+    - id: page_now
+      bg_color: 0x111318
+      on_load:
+        - lambda: id(current_page) = 0;
+        - script.execute: ui_load_cover
+      widgets:
+        - obj:
+            id: now_cover_box
+            styles: st_card_box
+            align: TOP_MID
+            y: 8
+            width: 340
+            height: 340
+            radius: 18
+            scrollable: false
+            widgets:
+              - label:
+                  id: now_cover_ph
+                  align: CENTER
+                  text_font: mdi_96
+                  text_color: 0x5A6170
+                  text: "\U000F0388"
+              - image:
+                  id: now_cover_img
+                  src: cover_now
+                  align: CENTER
+                  hidden: true
+              # 暫停／離線提示：疊在封面下緣，不佔文字列
+              - label:
+                  id: now_hint
+                  align: BOTTOM_MID
+                  y: -12
+                  bg_color: 0x000000
+                  bg_opa: 70%
+                  radius: 14
+                  pad_top: 4
+                  pad_bottom: 4
+                  pad_left: 14
+                  pad_right: 14
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: ""
+                  hidden: true
+        - label:
+            id: now_title
+            align: TOP_MID
+            y: 352
+            width: 440
+            text_align: CENTER
+            long_mode: SCROLL_CIRCULAR
+            text_font: font_title
+            text_color: 0xFFFFFF
+            text: ""
+        - label:
+            id: now_artist
+            align: TOP_MID
+            y: 387
+            width: 440
+            text_align: CENTER
+            long_mode: DOT
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: ""
+        - label:
+            id: now_offline
+            align: TOP_RIGHT
+            x: -12
+            y: 8
+            text_font: mdi_28
+            text_color: 0xE5A50A
+            text: "\U000F0164"
+            hidden: true
+        # 透明觸控層：點封面與歌名區只換頁，不會暫停（不蓋住底部控制列）
+        - obj:
+            id: now_touch
+            x: 0
+            y: 0
+            width: 480
+            height: 420
+            bg_opa: TRANSP
+            border_width: 0
+            scrollable: false
+            on_short_click:
+              - lvgl.page.show: page_ctrl
+        # 底部控制列：音量－／上一首／播放暫停／下一首／音量＋
+        - button:
+            id: now_vol_down
+            styles: st_flat_btn
+            x: 64
+            y: 432
+            width: 44
+            height: 44
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - script.execute:
+                  id: volume_step
+                  delta: -3
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F075E"
+        - button:
+            id: now_prev
+            styles: st_flat_btn
+            x: 144
+            y: 432
+            width: 44
+            height: 44
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: id(ma_client)->previous_track();
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F04AE"
+        - button:
+            id: now_play
+            x: 216
+            y: 430
+            width: 48
+            height: 48
+            radius: 24
+            bg_color: 0xE8EAFF
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0xB9C0E8
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - script.execute: on_play_button
+            widgets:
+              - label:
+                  id: now_play_icon
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0x1B2230
+                  text: "\U000F040A"
+        - button:
+            id: now_next
+            styles: st_flat_btn
+            x: 292
+            y: 432
+            width: 44
+            height: 44
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: id(ma_client)->next_track();
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F04AD"
+        - button:
+            id: now_vol_up
+            styles: st_flat_btn
+            x: 372
+            y: 432
+            width: 44
+            height: 44
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - script.execute:
+                  id: volume_step
+                  delta: 3
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F075D"
+
+    # ======================= 02 一般播放控制 =======================
+    - id: page_ctrl
+      bg_color: 0x111318
+      on_load:
+        - lambda: id(current_page) = 1;
+        - script.execute: ui_refresh
+      widgets:
+        # 頂列：播放器（左）／設定（中）／使用者（右）
+        - button:
+            id: btn_player
+            styles: st_flat_btn
+            x: 8
+            y: 8
+            width: 176
+            height: 44
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lambda: id(current_page) = 3;
+              - lambda: ui::build_players(id(pp_list), id(ma_client), font_body_engine, mdi_28_engine);
+              - lvgl.page.show: page_players
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 6
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F04C3"
+              - label:
+                  id: ctrl_player_name
+                  align: LEFT_MID
+                  x: 40
+                  width: 130
+                  long_mode: DOT
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: ""
+        - button:
+            id: btn_settings
+            styles: st_flat_btn
+            align: TOP_MID
+            x: 0
+            y: 8
+            width: 112
+            height: 44
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_settings
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F08BB"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: "設定"
+        - button:
+            id: ctrl_user_box
+            styles: st_flat_btn
+            align: TOP_RIGHT
+            x: -8
+            y: 8
+            width: 164
+            height: 44
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_users
+            widgets:
+              # 名字靠右、圖示緊貼在名字右邊
+              - label:
+                  id: ctrl_user_name
+                  align: RIGHT_MID
+                  x: -40
+                  width: 116
+                  text_align: RIGHT
+                  long_mode: DOT
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: ""
+              - label:
+                  align: RIGHT_MID
+                  x: -6
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0B55"
+        # 進度條在封面上方；時間（小字）在封面左右、靠上
+        - slider:
+            id: ctrl_progress
+            x: 28
+            y: 66
+            width: 424
+            height: 6
+            min_value: 0
+            max_value: 1000
+            bg_color: 0x3A3F4A
+            radius: 3
+            indicator:
+              bg_color: 0x8AB4F8
+              radius: 3
+            knob:
+              bg_color: 0x8AB4F8
+              pad_all: 4
+            disabled:
+              opa: 40%
+            on_press:
+              - lambda: id(progress_dragging) = true;
+            on_release:
+              - lambda: |-
+                  id(progress_dragging) = false;
+                  int dur = id(ma_client)->duration_s();
+                  if (dur > 0) id(ma_client)->seek((int)((int64_t) x * dur / 1000));
+        # 封面：點一下回待機畫面
+        - obj:
+            id: ctrl_cover_box
+            styles: st_card_box
+            align: TOP_MID
+            y: 82
+            width: 166
+            height: 166
+            radius: 14
+            scrollable: false
+            on_short_click:
+              - lvgl.page.show: page_now
+            widgets:
+              - label:
+                  id: ctrl_cover_ph
+                  align: CENTER
+                  text_font: mdi_36
+                  text_color: 0x5A6170
+                  text: "\U000F040A"
+              - image:
+                  id: ctrl_cover_img
+                  src: cover_ctrl
+                  align: CENTER
+                  hidden: true
+        - label:
+            id: ctrl_elapsed
+            x: 28
+            y: 84
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: "--:--"
+        - label:
+            id: ctrl_total
+            align: TOP_RIGHT
+            x: -28
+            y: 84
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: "--:--"
+        - label:
+            id: ctrl_offline
+            x: 28
+            y: 120
+            text_font: mdi_28
+            text_color: 0xE5A50A
+            text: "\U000F0164"
+            hidden: true
+        - label:
+            id: ctrl_title
+            align: TOP_MID
+            y: 252
+            width: 440
+            text_align: CENTER
+            long_mode: SCROLL_CIRCULAR
+            text_font: font_title
+            text_color: 0xFFFFFF
+            text: ""
+        - label:
+            id: ctrl_artist
+            align: TOP_MID
+            y: 286
+            width: 440
+            text_align: CENTER
+            long_mode: DOT
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: ""
+        # 傳輸控制列
+        - button:
+            id: btn_shuffle
+            styles: st_flat_btn
+            x: 40
+            y: 324
+            width: 56
+            height: 56
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: id(ma_client)->toggle_shuffle();
+            widgets:
+              - label:
+                  id: ctrl_shuffle_icon
+                  align: CENTER
+                  text_font: mdi_36
+                  text_color: 0xFFFFFF
+                  text: "\U000F049E"
+        - button:
+            id: btn_prev
+            styles: st_flat_btn
+            x: 124
+            y: 324
+            width: 56
+            height: 56
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: id(ma_client)->previous_track();
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_36
+                  text_color: 0xFFFFFF
+                  text: "\U000F04AE"
+        - button:
+            id: btn_play
+            x: 208
+            y: 320
+            width: 64
+            height: 64
+            radius: 32
+            bg_color: 0xE8EAFF
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0xB9C0E8
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - script.execute: on_play_button
+            widgets:
+              - label:
+                  id: ctrl_play_icon
+                  align: CENTER
+                  text_font: mdi_36
+                  text_color: 0x1B2230
+                  text: "\U000F040A"
+        - button:
+            id: btn_next
+            styles: st_flat_btn
+            x: 300
+            y: 324
+            width: 56
+            height: 56
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: id(ma_client)->next_track();
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_36
+                  text_color: 0xFFFFFF
+                  text: "\U000F04AD"
+        - button:
+            id: btn_repeat
+            styles: st_flat_btn
+            x: 384
+            y: 324
+            width: 56
+            height: 56
+            pressed:
+              styles: st_pressed
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: id(ma_client)->cycle_repeat();
+            widgets:
+              - label:
+                  id: ctrl_repeat_icon
+                  align: CENTER
+                  text_font: mdi_36
+                  text_color: 0xFFFFFF
+                  text: "\U000F0457"
+        # 音量列（播放器不支援時隱藏）
+        - obj:
+            id: ctrl_volume_row
+            x: 8
+            y: 384
+            width: 464
+            height: 40
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollable: false
+            widgets:
+              - button:
+                  id: btn_mute
+                  styles: st_flat_btn
+                  x: 4
+                  y: 0
+                  width: 44
+                  height: 40
+                  pressed:
+                    styles: st_pressed
+                  on_short_click:
+                    - lambda: id(ma_client)->toggle_mute();
+                  widgets:
+                    - label:
+                        id: ctrl_mute_icon
+                        align: CENTER
+                        text_font: mdi_28
+                        text_color: 0xFFFFFF
+                        text: "\U000F057E"
+              - label:
+                  id: ctrl_vol_pct
+                  x: 52
+                  y: 4
+                  width: 60
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: ""
+              - slider:
+                  id: ctrl_volume
+                  x: 118
+                  y: 17
+                  width: 220
+                  height: 6
+                  min_value: 0
+                  max_value: 100
+                  bg_color: 0x3A3F4A
+                  radius: 3
+                  indicator:
+                    bg_color: 0x8AB4F8
+                    radius: 3
+                  knob:
+                    bg_color: 0xFFFFFF
+                    pad_all: 6
+                  on_press:
+                    - lambda: id(volume_dragging) = true;
+                  on_value:
+                    - lambda: |-
+                        id(ma_client)->set_volume_throttled((int) x);
+                        ui::set_label(id(ctrl_vol_pct), std::to_string((int) x) + "%", font_body_engine);
+                  on_release:
+                    - lambda: |-
+                        id(volume_dragging) = false;
+                        id(ma_client)->set_volume_throttled((int) x);
+                        id(vol_hold_until) = millis() + 1500;
+              # 一次 ±3%
+              - button:
+                  styles: st_flat_btn
+                  x: 356
+                  y: 0
+                  width: 48
+                  height: 40
+                  bg_color: 0x2A3242
+                  bg_opa: COVER
+                  radius: 10
+                  pressed:
+                    bg_color: 0x3A4458
+                  on_short_click:
+                    - script.execute:
+                        id: volume_step
+                        delta: -3
+                  widgets:
+                    - label:
+                        align: CENTER
+                        text_font: mdi_28
+                        text_color: 0xFFFFFF
+                        text: "\U000F0374"
+              - button:
+                  styles: st_flat_btn
+                  x: 412
+                  y: 0
+                  width: 48
+                  height: 40
+                  bg_color: 0x2A3242
+                  bg_opa: COVER
+                  radius: 10
+                  pressed:
+                    bg_color: 0x3A4458
+                  on_short_click:
+                    - script.execute:
+                        id: volume_step
+                        delta: 3
+                  widgets:
+                    - label:
+                        align: CENTER
+                        text_font: mdi_28
+                        text_color: 0xFFFFFF
+                        text: "\U000F0415"
+        # 底列：佇列（左半）／播放清單（右半），無底色，圖示＋文字置中
+        - button:
+            id: btn_queue
+            styles: st_flat_btn
+            x: 8
+            y: 436
+            width: 224
+            height: 42
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_queue
+            widgets:
+              # 圖示＋文字整組置中
+              - obj:
+                  align: CENTER
+                  width: SIZE_CONTENT
+                  height: SIZE_CONTENT
+                  bg_opa: TRANSP
+                  border_width: 0
+                  pad_all: 0
+                  layout:
+                    type: FLEX
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 8
+                  clickable: false
+                  event_bubble: true
+                  widgets:
+                    - label:
+                        text_font: mdi_28
+                        text_color: 0xFFFFFF
+                        text: "\U000F0411"
+                    - label:
+                        text_font: font_btn
+                        text_color: 0xFFFFFF
+                        text: "佇列"
+        - button:
+            id: btn_playlists
+            styles: st_flat_btn
+            align: TOP_RIGHT
+            x: -8
+            y: 436
+            width: 224
+            height: 42
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_playlists
+            widgets:
+              # 圖示＋文字整組置中
+              - obj:
+                  align: CENTER
+                  width: SIZE_CONTENT
+                  height: SIZE_CONTENT
+                  bg_opa: TRANSP
+                  border_width: 0
+                  pad_all: 0
+                  layout:
+                    type: FLEX
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 8
+                  clickable: false
+                  event_bubble: true
+                  widgets:
+                    - label:
+                        text_font: mdi_28
+                        text_color: 0xFFFFFF
+                        text: "\U000F0CB8"
+                    - label:
+                        text_font: font_btn
+                        text_color: 0xFFFFFF
+                        text: "播放清單"
+
+    # ======================= 04 播放清單 =======================
+    - id: page_playlists
+      bg_color: 0x111318
+      on_load:
+        - lambda: |-
+            id(current_page) = 2;
+            lv_obj_scroll_to_y(id(pl_list), 0, LV_ANIM_OFF);
+            // 每次進來從第一頁重新載入（使用者可能已切換，也能反映 MA 端新增的清單與排序）
+            if (!id(ma_client)->refresh_playlists())
+              ui::build_playlists(id(pl_list), id(ma_client), font_body_engine, mdi_28_engine);
+      widgets:
+        - button:
+            id: pl_back
+            styles: st_flat_btn
+            x: 4
+            y: 4
+            width: 220
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_ctrl
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0141"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  text: "播放清單"
+        # 重新整理：重讀 MA 上的清單與排序
+        - button:
+            id: pl_refresh
+            styles: st_flat_btn
+            align: TOP_RIGHT
+            x: -8
+            y: 4
+            width: 64
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lambda: |-
+                  lv_obj_scroll_to_y(id(pl_list), 0, LV_ANIM_OFF);
+                  if (id(ma_client)->refresh_playlists()) {
+                    ui::build_playlists(id(pl_list), id(ma_client), font_body_engine, mdi_28_engine);
+                    ui::show_toast("與 Music Assistant 同步中…", font_body_engine, 1500);
+                  } else {
+                    ui::show_toast("尚未連線，無法同步", font_body_engine, 2000);
+                  }
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0450"
+        # 列表不能用手指捲動（常誤觸），改用下方翻頁鍵；一頁 4 列
+        - obj:
+            id: pl_list
+            x: 16
+            y: 64
+            width: 448
+            height: 352
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: "OFF"
+        - button:
+            id: pl_up
+            x: 16
+            y: 424
+            width: 216
+            height: 48
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: ui::nav_page(ui::playlist_nav(), -1, 336);
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F005D"
+        - button:
+            id: pl_down
+            x: 248
+            y: 424
+            width: 216
+            height: 48
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: ui::nav_page(ui::playlist_nav(), 1, 336);
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0045"
+
+    # ======================= 播放器選擇 =======================
+    - id: page_players
+      bg_color: 0x111318
+      on_load:
+        - lambda: |-
+            id(current_page) = 3;
+            lv_obj_scroll_to_y(id(pp_list), 0, LV_ANIM_OFF);
+            ui::build_players(id(pp_list), id(ma_client), font_body_engine, mdi_28_engine);
+      widgets:
+        - button:
+            styles: st_flat_btn
+            x: 4
+            y: 4
+            width: 220
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_ctrl
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0141"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  text: "播放器"
+        # 同播放清單頁：不能用手指捲動，用下方翻頁鍵；一頁 4 列
+        - obj:
+            id: pp_list
+            x: 16
+            y: 64
+            width: 448
+            height: 352
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: "OFF"
+        - button:
+            id: pp_up
+            x: 16
+            y: 424
+            width: 216
+            height: 48
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: ui::nav_page(ui::players_nav(), -1, 336);
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F005D"
+        - button:
+            id: pp_down
+            x: 248
+            y: 424
+            width: 216
+            height: 48
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: ui::nav_page(ui::players_nav(), 1, 336);
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0045"
+
+    # ======================= 使用者切換 =======================
+    - id: page_users
+      bg_color: 0x111318
+      on_load:
+        - lambda: |-
+            id(current_page) = 4;
+            ui::build_users(id(us_list), id(ma_client), font_body_engine, mdi_28_engine);
+      widgets:
+        - button:
+            styles: st_flat_btn
+            x: 4
+            y: 4
+            width: 260
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_ctrl
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0141"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  text: "切換使用者"
+        - label:
+            id: us_subtitle
+            x: 24
+            y: 62
+            width: 432
+            text_font: font_body
+            text_color: 0x9AA0AA
+            long_mode: DOT
+            text: "各自只看得到可用的播放器與清單"
+        - obj:
+            id: us_list
+            x: 16
+            y: 104
+            width: 448
+            height: 376
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: "OFF"
+
+    # ======================= 播放清單內頁 =======================
+    - id: page_tracks
+      bg_color: 0x111318
+      on_load:
+        - lambda: id(current_page) = 5;
+        - script.execute: tracks_refresh
+      widgets:
+        - button:
+            styles: st_flat_btn
+            x: 4
+            y: 4
+            width: 460
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_playlists
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0141"
+              - label:
+                  id: tr_title
+                  align: LEFT_MID
+                  x: 44
+                  width: 404
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  text: ""
+        - label:
+            id: tr_subtitle
+            x: 24
+            y: 60
+            width: 432
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: ""
+        # 播放方式放在最上面：看完曲目再決定
+        - button:
+            id: btn_tr_play
+            x: 16
+            y: 100
+            width: 216
+            height: 56
+            radius: 14
+            bg_color: 0xE8EAFF
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0xB9C0E8
+            on_short_click:
+              - script.execute:
+                  id: play_open
+                  option: "replace"
+                  idx: -1
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 26
+                  text_font: mdi_28
+                  text_color: 0x1B2230
+                  text: "\U000F040A"
+              - label:
+                  align: LEFT_MID
+                  x: 62
+                  text_font: font_body
+                  text_color: 0x1B2230
+                  text: "立即播放"
+        - button:
+            id: btn_tr_queue
+            x: 248
+            y: 100
+            width: 216
+            height: 56
+            radius: 14
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            on_short_click:
+              - script.execute:
+                  id: play_open
+                  option: "add"
+                  idx: -1
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 26
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0412"
+              - label:
+                  align: LEFT_MID
+                  x: 62
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: "加入佇列"
+        - obj:
+            id: tr_list
+            x: 16
+            y: 168
+            width: 448
+            height: 312
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: "OFF"
+
+    # ======================= 設定 =======================
+    - id: page_settings
+      bg_color: 0x111318
+      on_load:
+        - lambda: id(current_page) = 6;
+        - script.execute: settings_refresh
+      widgets:
+        - button:
+            styles: st_flat_btn
+            x: 4
+            y: 4
+            width: 200
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_ctrl
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0141"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  text: "設定"
+        - button:
+            align: TOP_RIGHT
+            x: -16
+            y: 8
+            width: 150
+            height: 44
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            on_short_click:
+              - lambda: |-
+                  id(ma_client)->reconnect();
+                  ui::show_toast("重新連線 Music Assistant…", font_body_engine, 2500);
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 10
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0709"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_body
+                  text_color: 0xFFFFFF
+                  text: "重新連線"
+        - label:
+            x: 24
+            y: 64
+            text_font: mdi_28
+            text_color: 0x9AA0AA
+            text: "\U000F00DF"
+        - label:
+            x: 64
+            y: 64
+            text_font: font_body
+            text_color: 0xFFFFFF
+            text: "螢幕亮度"
+        - label:
+            x: 24
+            y: 132
+            text_font: mdi_28
+            text_color: 0x9AA0AA
+            text: "\U000F0594"
+        - label:
+            x: 64
+            y: 132
+            text_font: font_body
+            text_color: 0xFFFFFF
+            text: "待機畫面亮度"
+        - label:
+            x: 24
+            y: 200
+            text_font: mdi_28
+            text_color: 0x9AA0AA
+            text: "\U000F051B"
+        - label:
+            x: 64
+            y: 200
+            text_font: font_body
+            text_color: 0xFFFFFF
+            text: "閒置回待機畫面"
+        - label:
+            x: 24
+            y: 260
+            text_font: mdi_28
+            text_color: 0x9AA0AA
+            text: "\U000F0D90"
+        - label:
+            x: 64
+            y: 260
+            text_font: font_body
+            text_color: 0xFFFFFF
+            text: "沒播放時關閉螢幕"
+        - label:
+            id: set_bl_val
+            align: TOP_RIGHT
+            x: -24
+            y: 64
+            text_font: font_body
+            text_color: 0x8AB4F8
+            text: ""
+        - slider:
+            id: set_bl
+            x: 36
+            y: 106
+            width: 408
+            height: 8
+            min_value: 10
+            max_value: 100
+            bg_color: 0x3A3F4A
+            radius: 4
+            indicator:
+              bg_color: 0x8AB4F8
+              radius: 4
+            knob:
+              bg_color: 0xFFFFFF
+              pad_all: 8
+            on_value:
+              - lambda: |-
+                  id(bl_active) = (int) x;
+                  id(bl_applied) = -1;
+              - script.execute: apply_backlight
+              - script.execute: settings_refresh
+        - label:
+            id: set_sb_val
+            align: TOP_RIGHT
+            x: -24
+            y: 132
+            text_font: font_body
+            text_color: 0x8AB4F8
+            text: ""
+        - slider:
+            id: set_sb
+            x: 36
+            y: 174
+            width: 408
+            height: 8
+            min_value: 0
+            max_value: 100
+            bg_color: 0x3A3F4A
+            radius: 4
+            indicator:
+              bg_color: 0x8AB4F8
+              radius: 4
+            knob:
+              bg_color: 0xFFFFFF
+              pad_all: 8
+            on_value:
+              - lambda: |-
+                  id(bl_standby) = (int) x;
+                  // 預覽待機亮度（0 時用 5% 示意，放開後恢復）
+                  auto c = id(display_backlight).turn_on();
+                  c.set_brightness((x < 5 ? 5 : x) / 100.0f);
+                  c.set_transition_length(0);
+                  c.perform();
+                  id(bl_applied) = -2;
+              - script.execute: settings_refresh
+            on_release:
+              - lambda: id(bl_applied) = -1;
+              - script.execute: apply_backlight
+        - button:
+            styles: st_flat_btn
+            x: 286
+            y: 192
+            width: 48
+            height: 44
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            pressed:
+              bg_color: 0x3A4458
+            on_short_click:
+              - script.execute:
+                  id: idle_step
+                  dir: -1
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0374"
+        - button:
+            styles: st_flat_btn
+            x: 416
+            y: 192
+            width: 48
+            height: 44
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            pressed:
+              bg_color: 0x3A4458
+            on_short_click:
+              - script.execute:
+                  id: idle_step
+                  dir: 1
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0415"
+        - button:
+            styles: st_flat_btn
+            x: 286
+            y: 252
+            width: 48
+            height: 44
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            pressed:
+              bg_color: 0x3A4458
+            on_short_click:
+              - script.execute:
+                  id: off_step
+                  dir: -1
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0374"
+        - button:
+            styles: st_flat_btn
+            x: 416
+            y: 252
+            width: 48
+            height: 44
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            pressed:
+              bg_color: 0x3A4458
+            on_short_click:
+              - script.execute:
+                  id: off_step
+                  dir: 1
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0415"
+        - label:
+            id: set_idle_val
+            x: 334
+            y: 200
+            width: 82
+            text_align: CENTER
+            text_font: font_body
+            text_color: 0x8AB4F8
+            text: ""
+        - label:
+            id: set_off_val
+            x: 334
+            y: 260
+            width: 82
+            text_align: CENTER
+            text_font: font_body
+            text_color: 0x8AB4F8
+            text: ""
+        # 分隔線＋裝置資訊
+        - obj:
+            x: 24
+            y: 316
+            width: 432
+            height: 1
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            radius: 0
+        - label:
+            x: 24
+            y: 332
+            text_font: mdi_28
+            text_color: 0x9AA0AA
+            text: "\U000F02FD"
+        - label:
+            id: set_info
+            x: 64
+            y: 332
+            width: 392
+            long_mode: WRAP
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: ""
+
+    # ======================= 佇列 =======================
+    - id: page_queue
+      bg_color: 0x111318
+      on_load:
+        - lambda: |-
+            id(current_page) = 7;
+            ui::set_label(id(q_player), id(ma_client)->player_name(), font_body_engine);
+            lv_obj_scroll_to_y(id(q_list), 0, LV_ANIM_OFF);
+            if (!id(ma_client)->load_queue(false)) ui::build_queue(id(q_list), id(ma_client), font_body_engine);
+      widgets:
+        - button:
+            styles: st_flat_btn
+            x: 4
+            y: 4
+            width: 200
+            height: 52
+            pressed:
+              styles: st_pressed
+            on_short_click:
+              - lvgl.page.show: page_ctrl
+            widgets:
+              - label:
+                  align: LEFT_MID
+                  x: 8
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0141"
+              - label:
+                  align: LEFT_MID
+                  x: 44
+                  text_font: font_title
+                  text_color: 0xFFFFFF
+                  text: "佇列"
+        - label:
+            id: q_player
+            align: TOP_RIGHT
+            x: -24
+            y: 18
+            width: 220
+            text_align: RIGHT
+            text_font: font_body
+            text_color: 0x9AA0AA
+            text: ""
+        - obj:
+            id: q_list
+            x: 16
+            y: 64
+            width: 448
+            height: 352
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: "OFF"
+        - button:
+            id: q_up
+            x: 16
+            y: 424
+            width: 216
+            height: 48
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: ui::nav_page(ui::queue_nav(), -1, 288);
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F005D"
+        - button:
+            id: q_down
+            x: 248
+            y: 424
+            width: 216
+            height: 48
+            radius: 12
+            bg_color: 0x2A3242
+            bg_opa: COVER
+            border_width: 0
+            shadow_width: 0
+            pressed:
+              bg_color: 0x3A4458
+            disabled:
+              styles: st_disabled
+            on_short_click:
+              - lambda: ui::nav_page(ui::queue_nav(), 1, 288);
+            widgets:
+              - label:
+                  align: CENTER
+                  text_font: mdi_28
+                  text_color: 0xFFFFFF
+                  text: "\U000F0045"

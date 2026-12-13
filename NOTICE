@@ -1,0 +1,21 @@
+ma-player — GUITION ESP32-S3-4848S040 Music Assistant 觸控控制器
+
+本專案原始碼以 MIT 授權釋出（見 LICENSE）。字型與第三方材料依各自授權。
+
+第三方材料與參考來源：
+
+- VahaC/ha-media-controller（MIT, Copyright (c) 2026 VahaC）
+  commit 96faf240c7e88b1855f63aa8280e724d3cfc2423
+  參考其 LVGL 版面、喚醒觸控不穿透及封面依元件尺寸解碼的作法。若日後直接複製其程式碼或資產，
+  須在對應檔案保留 MIT 授權全文與著作權聲明。
+- lewiskingy/music-controller（Apache-2.0）
+  commit 6f76f974a86a7f4132710864067baf46d46b7936
+  僅參考設計（請求世代、命令參數上限、重連後重抓快照），未複製程式碼。
+- Music Assistant server / client / models（Apache-2.0）
+  依其公開 API 與資料模型實作通訊；未包含其程式碼。
+- ESPHome（MIT／GPLv3 依元件）、ESP-IDF（Apache-2.0）、LVGL 8.4（MIT）、
+  espressif/esp_websocket_client（Apache-2.0）、ArduinoJson（MIT）：編譯時由工具鏈取得。
+- 字型（隨韌體編譯，位於 firmware/fonts/）：
+  Noto Sans TC Medium（Google，SIL OFL 1.1）；
+  Droid Sans Fallback Full（Google，Apache-2.0；字型包中 Noto Sans TC 缺少的簡中與韓文字）；
+  Material Design Icons 7.2.96（Pictogrammers，Apache-2.0）。
